@@ -79,6 +79,9 @@ if (typeof globalThis.document === 'undefined') {
                 _innerHTML: '',
                 setAttribute: () => {},
                 appendChild: () => {},
+                // Anchor/download stubs (e.g. settings export) call .click();
+                // a no-op keeps the download pipeline observable in tests.
+                click: () => {},
             };
             Object.defineProperty(el, 'textContent', {
                 get() { return this._textContent ?? ''; },
