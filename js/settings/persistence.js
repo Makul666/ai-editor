@@ -259,6 +259,61 @@ export function collectAndSave() {
 }
 
 /**
+ * True when a value carries a live credential. Empty strings, null/undefined
+ * and whitespace-only strings are treated as absent so the redaction pass
+ * never reports "secrets removed" for an unconfigured field.
+ */
+function hasCredential(value) {
+    return typeof value === 'string' ? value.trim().length > 0 : Boolean(value);
+}
+
+/**
+ * Deep-copy a value with credential fields replaced by empty strings.
+ * Used by the secret-free export path; structurally identical output so
+ * import-side migrations keep working.
+ */
+function redactCredentialsDeep(value) {
+    if (Array.isArray(value)) return value.map(redactCredentialsDeep);
+    if (value && typeof value === 'object') {
+        const out = {};
+        for (const [k, v] of Object.entries(value)) {
+            out[k] = CREDENTIAL_KEYS.includes(k.toLowerCase()) ? '' : redactCredentialsDeep(v);
+        }
+        return out;
+    }
+    return value;
+}
+
+// Lowercased key names whose string values are bearer credentials. Matched
+// exactly (not substring) so unrelated keys like `tokenizer` stay untouched.
+const CREDENTIAL_KEYS = ['token', 'apikey', 'accesstoken', 'refreshtoken', 'password'];
+
+/**
+ * Collect the credential-bearing fields from the current settings state.
+ * Single source of truth shared by the secret-free export redaction and the
+ * export confirmation dialog so the two can never drift apart.
+ *
+ * @param {Object} [source] - defaults to `State.settings`
+ * @returns {{ paths: string[], count: number }} dot-paths of populated secrets
+ */
+export function collectSecretPaths(source) {
+    const s = source || State.settings || {};
+    const paths = [];
+    (s.connections || []).forEach((c, i) => {
+        if (hasCredential(c && c.token)) paths.push(`connections[${i}].token`);
+    });
+    if (hasCredential(s.llmApiKey)) paths.push('llmApiKey');
+    if (hasCredential(s.embeddingApiKey)) paths.push('embeddingApiKey');
+    // MCP server bearer tokens are persisted inside `settings` (see
+    // collectAndSave → MCPServerRegistry.serialize), so they ride along in
+    // the export blob and must be counted/redacted too.
+    (s.mcpServers || []).forEach((m, i) => {
+        if (hasCredential(m && m.token)) paths.push(`mcpServers[${i}].token`);
+    });
+    return { paths, count: paths.length };
+}
+
+/**
  * Export all settings to JSON file for backup/transfer.
  *
  * 1.4.4 — when the workspace-settings file layer is active, the user's
@@ -266,21 +321,58 @@ export function collectAndSave() {
  * true global values. Exporting that merged view would silently bake
  * the open project's theme/role/etc. into a "global" backup. We pull
  * the un-merged originals from the file layer for safelisted keys.
+ *
+ * Credentials boundary: the export blob contains plaintext API tokens
+ * (`connections[].token`, `llmApiKey`, `embeddingApiKey`). The user is now
+ * told this before the download happens and may choose a secret-free
+ * variant instead — same structure, credential fields blanked. See
+ * docs/SECURITY.md ("Settings export").
  */
-export function exportSettings() {
+export async function exportSettings() {
     const wsActive = (() => {
         try { return workspaceSettingsIsEnabled(); } catch { return false; }
     })();
     const originals = wsActive ? workspaceSettingsGetOriginalGlobals() : {};
     const pickGlobal = (key) => (key in originals ? originals[key] : State.settings[key]);
 
+    // Ask before writing anything to disk. Fail closed: if the choice UI is
+    // unavailable or throws, we abort rather than silently shipping secrets.
+    let includeSecrets = false;
+    const { paths, count } = collectSecretPaths();
+    if (count > 0) {
+        const preview = paths.slice(0, 5).map(p => `• ${p}`).join('\n');
+        const { showConfirm } = await import('../ui/dialogs.js');
+        includeSecrets = await showConfirm(
+            `Your settings contain ${count} stored credential(s):\n\n${preview}${paths.length > 5 ? `\n… and ${paths.length - 5} more` : ''}\n\n` +
+            '"Export with credentials" writes these tokens in plaintext to the downloaded JSON file. Anyone holding that file can access your Git and LLM providers.\n\n' +
+            '"Export without credentials" keeps every setting but leaves the token fields empty (you will need to re-enter them after import).\n\n' +
+            'Include credentials in the export?',
+            { title: 'Export settings', okLabel: 'Export with credentials', cancelLabel: 'Export without credentials', variant: 'danger' }
+        );
+        if (!includeSecrets) window.showToast?.('Exporting without credentials — token fields will be empty', 'info');
+    } else {
+        const { showConfirm } = await import('../ui/dialogs.js');
+        includeSecrets = await showConfirm(
+            'Export settings to a JSON file?\n\nNo stored credentials were found, so the file contains configuration only.',
+            { title: 'Export settings', okLabel: 'Export', cancelLabel: 'Cancel' }
+        );
+    }
+    if (!includeSecrets && count === 0) {
+        // Cancel on the no-credentials prompt aborts entirely. When secrets
+        // exist, decline means "export without credentials" and we continue.
+        console.log('[Settings] Export cancelled by user');
+        return;
+    }
+
+    const strip = (v) => includeSecrets ? v : redactCredentialsDeep(v);
+
     const settings = {
-        // Git Connections
-        connections: State.settings.connections || [],
+        // Git Connections (tokens blanked unless the user opted in above)
+        connections: strip(State.settings.connections || []),
 
         // LLM Configuration
         llmEndpoint: State.settings.llmEndpoint,
-        llmApiKey: State.settings.llmApiKey,
+        llmApiKey: includeSecrets ? State.settings.llmApiKey : '',
         llmModel: State.settings.llmModel,
         commitModel: State.settings.commitModel,
         apiProvider: State.settings.apiProvider,
@@ -294,7 +386,7 @@ export function exportSettings() {
         useEmbeddings: pickGlobal('useEmbeddings'),
         embeddingProvider: pickGlobal('embeddingProvider'),
         embeddingEndpoint: State.settings.embeddingEndpoint,
-        embeddingApiKey: State.settings.embeddingApiKey,
+        embeddingApiKey: includeSecrets ? State.settings.embeddingApiKey : '',
         embeddingModel: pickGlobal('embeddingModel'),
         embeddingCacheExpiry: pickGlobal('embeddingCacheExpiry'),
         autoReindex: pickGlobal('autoReindex'),
@@ -326,6 +418,10 @@ export function exportSettings() {
         profile: pickGlobal('profile'),
         disabledModels: State.settings.disabledModels || [],
         ignorePatterns: State.settings.ignorePatterns,
+
+        // MCP server configs — serialize() carries bearer tokens, so this
+        // key must go through the same redaction pass as connections.
+        mcpServers: strip(State.settings.mcpServers || []),
         
         // Plugins
         pluginState: Storage.get('pluginState') || {},
@@ -337,7 +433,10 @@ export function exportSettings() {
         // Metadata
         exportedAt: new Date().toISOString(),
         exportedFrom: 'AI Editor',
-        version: '1.1'
+        version: '1.2',
+        // 1.2: explicit provenance so an imported/forwarded file can be told
+        // apart from a credential-bearing backup without opening every field.
+        secretsIncluded: includeSecrets && count > 0
     };
 
     const blob = new Blob([JSON.stringify(settings, null, 2)], { type: 'application/json' });

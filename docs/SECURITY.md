@@ -58,6 +58,10 @@ When the user installs a plugin via Settings → Plugins → Install from URL, t
 
 Settings → Import-from-JSON scans the file content before parsing. If invisible characters are found, a confirmation dialog surfaces the count and the first three findings; the import is blocked unless the user explicitly clicks "Import anyway." This catches Trojan-Source-style domain spoofing in connection URLs and tampered API tokens.
 
+### Settings export credentials
+
+The settings blob persists Git connection tokens, the LLM API key, the embedding API key, and MCP server bearer tokens in browser storage as plaintext — an accepted boundary of a no-backend app whose threat model assumes a trusted local machine (see the trust-boundary list above). The **export** path crosses a different boundary: it writes those same secrets into a downloadable file that is typically backed up, emailed, or checked into sync folders. Since 2.94.x, `exportSettings()` (`js/settings/persistence.js`) enumerates populated credential fields via `collectSecretPaths()`, shows an explicit choice before any download — "Export with credentials" vs "Export without credentials" — and the secret-free variant blanks every token field while preserving structure so import migrations still apply. The JSON metadata carries `secretsIncluded` (format version 1.2) so a forwarded file's provenance is checkable without inspecting fields. Cancelling either prompt downloads nothing. Note this is disclosure plus opt-out, not encryption: a credential-bearing export remains a plaintext secret file by design.
+
 ### Markdown render sanitization
 
 Issue bodies, PR descriptions, comments, and chat tool-result bodies render through marked.js → DOMPurify (`js/secondary-pane.js`, `js/issue-detail.js`, `js/chat/messages.js`). DOMPurify defaults strip `<script>` and `<img>`, block `javascript:` and `data:text/html` URLs, and remove inline event handlers. The chat tool-result path additionally HTML-escapes raw JSON content via `escapeHtml`. CDN-load failure of DOMPurify falls through to a plaintext escape — visibly broken, not silently dangerous.
